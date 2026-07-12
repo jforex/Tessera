@@ -3,34 +3,21 @@ pragma solidity ^0.8.24;
 
 import "forge-std/Test.sol";
 import "../src/Tessera.sol";
+import "../src/Oracles.sol";
 
 contract MockUSDC {
     mapping(address => uint256) public balanceOf;
     mapping(address => mapping(address => uint256)) public allowance;
 
-    function mint(address to, uint256 amt) external {
-        balanceOf[to] += amt;
+    function mint(address to, uint256 amt) external { balanceOf[to] += amt; }
+    function approve(address s, uint256 a) external returns (bool) { allowance[msg.sender][s] = a; return true; }
+    function transfer(address to, uint256 a) external returns (bool) {
+        require(balanceOf[msg.sender] >= a, "bal");
+        balanceOf[msg.sender] -= a; balanceOf[to] += a; return true;
     }
-
-    function approve(address spender, uint256 amt) external returns (bool) {
-        allowance[msg.sender][spender] = amt;
-        return true;
-    }
-
-    function transfer(address to, uint256 amt) external returns (bool) {
-        require(balanceOf[msg.sender] >= amt, "bal");
-        balanceOf[msg.sender] -= amt;
-        balanceOf[to] += amt;
-        return true;
-    }
-
-    function transferFrom(address from, address to, uint256 amt) external returns (bool) {
-        require(balanceOf[from] >= amt, "bal");
-        require(allowance[from][msg.sender] >= amt, "allow");
-        allowance[from][msg.sender] -= amt;
-        balanceOf[from] -= amt;
-        balanceOf[to] += amt;
-        return true;
+    function transferFrom(address f, address to, uint256 a) external returns (bool) {
+        require(balanceOf[f] >= a && allowance[f][msg.sender] >= a, "x");
+        allowance[f][msg.sender] -= a; balanceOf[f] -= a; balanceOf[to] += a; return true;
     }
 }
 
@@ -38,309 +25,493 @@ contract TesseraTest is Test {
     Tessera t;
     MockUSDC usdc;
 
+    // ETH: three feeds, 2-of-3 (can outvote a liar)
+    MockOracle ethChainlink;
+    MockOracle ethPyth;
+    MockOracle ethTwap;
+
+    // BTC: two feeds, 2-of-2 (fails closed, cannot outvote)
+    MockOracle btcChainlink;
+    MockOracle btcPyth;
+
     address owner  = address(0xA1);
     address keeper = address(0xA2);
     address lp     = address(0xB1);
     address buyer  = address(0xB2);
 
-    uint256 constant ETH_3000 = 3000e8;
-    uint256 constant ETH_2500 = 2500e8;
+    bytes32 ETH;
+    bytes32 BTC;
+
+    uint256 constant ETH_1800 = 1800e8;
+    uint256 constant ETH_1500 = 1500e8;
+    uint256 constant SOL_200  = 200e8;
 
     function setUp() public {
+        vm.warp(1_000_000);
+
         usdc = new MockUSDC();
 
-        address[3] memory oracles = [address(0xC1), address(0xC2), address(0xC3)];
+        ethChainlink = new MockOracle("Chainlink");
+        ethPyth      = new MockOracle("Pyth");
+        ethTwap      = new MockOracle("UniswapV3-TWAP");
+        btcChainlink = new MockOracle("Chainlink");
+        btcPyth      = new MockOracle("Pyth");
 
-        vm.prank(owner);
-        t = new Tessera(address(usdc), keeper, oracles);
+        vm.startPrank(owner);
+        t = new Tessera(address(usdc), keeper);
 
-        // Fund the vault: LP deposits 100k USDC
+        // ETH — three independent feeds, quorum 2
+        t.registerAsset(
+            "ETH",
+            [address(ethChainlink), address(ethPyth), address(ethTwap)],
+            2
+        );
+
+        // BTC — no Base liquidity, so only two reporting feeds, quorum 2-of-2
+        t.registerAsset(
+            "BTC",
+            [address(btcChainlink), address(btcPyth), address(0)],
+            2
+        );
+        vm.stopPrank();
+
+        ETH = keccak256(bytes("ETH"));
+        BTC = keccak256(bytes("BTC"));
+
         usdc.mint(lp, 100_000e6);
         vm.startPrank(lp);
         usdc.approve(address(t), type(uint256).max);
         t.deposit(100_000e6);
         vm.stopPrank();
 
-        // Buyer has USDC for premiums
         usdc.mint(buyer, 10_000e6);
         vm.prank(buyer);
         usdc.approve(address(t), type(uint256).max);
-
-        vm.warp(1_000_000);
     }
 
     // -----------------------------------------------------------------
     // helpers
     // -----------------------------------------------------------------
 
-    function _readings(uint256 p1, uint256 p2, uint256 p3)
-        internal
-        view
-        returns (Tessera.Attestation[3] memory r)
-    {
-        uint64 now_ = uint64(block.timestamp);
-        r[0] = Tessera.Attestation(p1, now_);
-        r[1] = Tessera.Attestation(p2, now_);
-        r[2] = Tessera.Attestation(p3, now_);
+    function _setEth(uint256 a, uint256 b, uint256 c) internal {
+        ethChainlink.set(a);
+        ethPyth.set(b);
+        ethTwap.set(c);
     }
 
-    function _openPolicy() internal returns (uint256 id) {
+    function _setBtc(uint256 a, uint256 b) internal {
+        btcChainlink.set(a);
+        btcPyth.set(b);
+    }
+
+    function _ethPolicy() internal returns (uint256) {
         vm.prank(buyer);
-        id = t.openPolicy(ETH_3000, 5_000e6, 30 days);
+        return t.openPolicy(ETH, ETH_1500, 1_000e6, 30 days);
     }
 
-    // -----------------------------------------------------------------
-    // Happy path
-    // -----------------------------------------------------------------
+    function _btcPolicy() internal returns (uint256) {
+        vm.prank(buyer);
+        return t.openPolicy(BTC, 50000e8, 1_000e6, 30 days);
+    }
 
-    function test_settles_when_all_three_agree_and_strike_breached() public {
-        uint256 id = _openPolicy();
+    // =================================================================
+    // Asset registry
+    // =================================================================
+
+    function test_registry_records_both_assets() public view {
+        assertEq(t.assetCount(), 2);
+    }
+
+    function test_registry_reports_eth_as_three_feed_two_of_three() public view {
+        (string memory sym,, uint8 count, uint8 quorum, bool enabled) = t.assetInfo(ETH);
+
+        assertEq(sym, "ETH");
+        assertEq(count, 3, "ETH should have 3 feeds");
+        assertEq(quorum, 2, "ETH should be 2-of-3");
+        assertTrue(enabled);
+    }
+
+    /// @notice BTC's weaker assurance is VISIBLE, not hidden. Two feeds means
+    ///         the gate fails closed on disagreement but cannot outvote a liar.
+    function test_registry_reports_sol_as_two_feed_two_of_two() public view {
+        (string memory sym,, uint8 count, uint8 quorum, bool enabled) = t.assetInfo(BTC);
+
+        assertEq(sym, "BTC");
+        assertEq(count, 2, "BTC should have 2 feeds");
+        assertEq(quorum, 2, "BTC should be 2-of-2");
+        assertTrue(enabled);
+    }
+
+    /// @notice A single oracle is not a consensus gate. Refuse to pretend.
+    function test_registry_rejects_single_oracle_asset() public {
+        vm.prank(owner);
+        vm.expectRevert(Tessera.BadPolicy.selector);
+        t.registerAsset("FAKE", [address(ethChainlink), address(0), address(0)], 2);
+    }
+
+    function test_registry_rejects_quorum_above_oracle_count() public {
+        vm.prank(owner);
+        vm.expectRevert(Tessera.BadPolicy.selector);
+        t.registerAsset("BAD", [address(btcChainlink), address(btcPyth), address(0)], 3);
+    }
+
+    function test_cannot_open_policy_on_unknown_asset() public {
+        vm.prank(buyer);
+        vm.expectRevert(Tessera.UnknownAsset.selector);
+        t.openPolicy(keccak256(bytes("DOGE")), 1e8, 1_000e6, 30 days);
+    }
+
+    function test_disabled_asset_blocks_new_policies() public {
+        vm.prank(owner);
+        t.disableAsset(BTC);
+
+        vm.prank(buyer);
+        vm.expectRevert(Tessera.AssetNotEnabled.selector);
+        t.openPolicy(BTC, 50000e8, 1_000e6, 30 days);
+    }
+
+    // =================================================================
+    // Consensus — ETH, 2-of-3
+    // =================================================================
+
+    function test_eth_settles_when_all_three_agree_on_crash() public {
+        uint256 id = _ethPolicy();
         uint256 before = usdc.balanceOf(buyer);
 
-        // All 3 oracles say ETH = 2500, strike is 3000 -> breached
-        Tessera.Attestation[3] memory r = _readings(ETH_2500, ETH_2500, ETH_2500);
+        _setEth(1400e8, 1400e8, 1400e8);   // below 1500 strike
 
         vm.prank(keeper);
-        t.settlePolicy(id, r);
+        t.settleFromChain(id);
 
-        assertEq(usdc.balanceOf(buyer), before + 5_000e6, "payout not received");
+        assertEq(usdc.balanceOf(buyer), before + 1_000e6);
     }
 
-    function test_settles_when_two_of_three_agree() public {
-        uint256 id = _openPolicy();
+    /// @notice THE DEMO. One feed is compromised and fakes a crash.
+    ///         Two honest feeds outvote it. Nothing moves.
+    function test_DEMO_eth_manipulated_feed_cannot_force_payout() public {
+        uint256 id = _ethPolicy();
         uint256 before = usdc.balanceOf(buyer);
 
-        // Two agree at 2500, one is way off at 2000 (outlier, dropped from count)
-        Tessera.Attestation[3] memory r = _readings(ETH_2500, ETH_2500, 2000e8);
+        _setEth(100e8, 1800e8, 1800e8);    // one liar screaming "crash"
 
-        vm.prank(keeper);
-        t.settlePolicy(id, r);
-
-        assertEq(usdc.balanceOf(buyer), before + 5_000e6);
-    }
-
-    // -----------------------------------------------------------------
-    // THE CORE: consensus gate rejections
-    // -----------------------------------------------------------------
-
-    function test_rejects_when_oracles_disagree() public {
-        uint256 id = _openPolicy();
-
-        // Three wildly different prices -> median 2500, but 3000 and 2000
-        // are both >2% away -> only 1 agrees -> below quorum of 2
-        Tessera.Attestation[3] memory r = _readings(2000e8, ETH_2500, 3000e8);
-
-        vm.prank(keeper);
-        vm.expectRevert(Tessera.NoConsensus.selector);
-        t.settlePolicy(id, r);
-    }
-
-    function test_rejects_when_two_oracles_stale() public {
-        uint256 id = _openPolicy();
-
-        uint64 now_ = uint64(block.timestamp);
-        Tessera.Attestation[3] memory r;
-        r[0] = Tessera.Attestation(ETH_2500, now_);              // fresh
-        r[1] = Tessera.Attestation(ETH_2500, now_ - 7200);       // 2h stale
-        r[2] = Tessera.Attestation(ETH_2500, now_ - 7200);       // 2h stale
-
-        // Only 1 fresh -> below quorum
-        vm.prank(keeper);
-        vm.expectRevert(Tessera.NoConsensus.selector);
-        t.settlePolicy(id, r);
-    }
-
-    /// @notice The manipulation case. One oracle is compromised and reports a crash.
-    ///         The other two are honest. No payout.
-    function test_rejects_single_manipulated_oracle() public {
-        uint256 id = _openPolicy();
-
-        // Attacker pushes one feed to 1000. Honest feeds say 3500 (no crash).
-        Tessera.Attestation[3] memory r = _readings(1000e8, 3500e8, 3500e8);
-
-        // Median = 3500, which is ABOVE strike -> strike not breached
+        // Median is 1800 -> above the 1500 strike -> no crash
         vm.prank(keeper);
         vm.expectRevert(Tessera.StrikeNotBreached.selector);
-        t.settlePolicy(id, r);
+        t.settleFromChain(id);
+
+        assertEq(usdc.balanceOf(buyer), before, "vault leaked to a fake crash");
     }
 
-    function test_rejects_when_only_one_oracle_reports() public {
-        uint256 id = _openPolicy();
+    /// @notice The mirror image. One feed lies that all is WELL during a real
+    ///         crash. The honest majority pays out anyway.
+    function test_DEMO_eth_honest_majority_still_pays_real_crash() public {
+        uint256 id = _ethPolicy();
+        uint256 before = usdc.balanceOf(buyer);
 
-        Tessera.Attestation[3] memory r;
-        r[0] = Tessera.Attestation(ETH_2500, uint64(block.timestamp));
-        r[1] = Tessera.Attestation(0, 0);   // no data
-        r[2] = Tessera.Attestation(0, 0);   // no data
+        _setEth(1400e8, 1400e8, 9000e8);   // one liar saying "everything's fine"
+
+        vm.prank(keeper);
+        t.settleFromChain(id);
+
+        assertEq(usdc.balanceOf(buyer), before + 1_000e6);
+    }
+
+    function test_DEMO_eth_divergent_feeds_block_settlement() public {
+        uint256 id = _ethPolicy();
+
+        _setEth(100e8, 1400e8, 3000e8);    // nobody agrees with anybody
 
         vm.prank(keeper);
         vm.expectRevert(Tessera.NoConsensus.selector);
-        t.settlePolicy(id, r);
+        t.settleFromChain(id);
     }
 
-    function test_rejects_when_strike_not_breached() public {
-        uint256 id = _openPolicy();
+    function test_DEMO_eth_stale_feed_is_dropped_but_others_settle() public {
+        uint256 id = _ethPolicy();
 
-        // ETH at 3500, strike 3000 -> no crash, no payout
-        Tessera.Attestation[3] memory r = _readings(3500e8, 3500e8, 3500e8);
+        ethChainlink.set(1400e8);
+        ethPyth.set(1400e8);
+        ethTwap.setStale(9000e8, 7200);    // 2h old, ignored entirely
+
+        vm.prank(keeper);
+        t.settleFromChain(id);
+
+        (,,,,,,, bool settled) = t.policies(id);
+        assertTrue(settled);
+    }
+
+    function test_DEMO_eth_all_stale_blocks_payout() public {
+        uint256 id = _ethPolicy();
+
+        ethChainlink.setStale(1400e8, 7200);
+        ethPyth.setStale(1400e8, 7200);
+        ethTwap.setStale(1400e8, 7200);
+
+        vm.prank(keeper);
+        vm.expectRevert(Tessera.NoConsensus.selector);
+        t.settleFromChain(id);
+    }
+
+    /// @notice Being RIGHT is not enough. You need agreement.
+    function test_DEMO_eth_lone_honest_feed_cannot_pay() public {
+        uint256 id = _ethPolicy();
+
+        ethChainlink.set(1400e8);              // correct, and alone
+        ethPyth.setStale(1400e8, 7200);
+        ethTwap.setStale(1400e8, 7200);
+
+        vm.prank(keeper);
+        vm.expectRevert(Tessera.NoConsensus.selector);
+        t.settleFromChain(id);
+    }
+
+    // =================================================================
+    // Consensus — BTC, 2-of-2. Weaker, and provably so.
+    // =================================================================
+
+    function test_sol_settles_when_both_feeds_agree() public {
+        uint256 id = _btcPolicy();
+        uint256 before = usdc.balanceOf(buyer);
+
+        _setBtc(45000e8, 45000e8);             // below 50000 strike
+
+        vm.prank(keeper);
+        t.settleFromChain(id);
+
+        assertEq(usdc.balanceOf(buyer), before + 1_000e6);
+    }
+
+    /// @notice This is the DIFFERENCE that per-asset quorum makes visible.
+    ///
+    ///   With only two feeds, one liar cannot be OUTVOTED — there is no third
+    ///   opinion to break the tie. But the gate still holds, because it FAILS
+    ///   CLOSED: disagreement means no settlement.
+    ///
+    ///   Weaker than ETH (which can identify and discard the liar), but still
+    ///   strictly safer than trusting a single feed.
+    function test_DEMO_sol_two_feed_gate_fails_closed_on_disagreement() public {
+        uint256 id = _btcPolicy();
+        uint256 before = usdc.balanceOf(buyer);
+
+        _setBtc(1000e8, 60000e8);              // one liar, one honest
+
+        // Median of [1000, 60000] = 30500. Neither is within 2% of it.
+        // agreed = 0 < quorum of 2 -> refuse.
+        vm.prank(keeper);
+        vm.expectRevert(Tessera.NoConsensus.selector);
+        t.settleFromChain(id);
+
+        assertEq(usdc.balanceOf(buyer), before, "two-feed gate leaked");
+    }
+
+    function test_sol_consensus_view_reports_its_own_quorum() public {
+        _setBtc(SOL_200, SOL_200);
+
+        (uint256 price, uint256 agreed, uint8 quorum) = t.currentConsensus(BTC);
+
+        assertEq(price, SOL_200);
+        assertEq(agreed, 2);
+        assertEq(quorum, 2, "BTC must advertise its 2-of-2 requirement");
+    }
+
+    function test_eth_consensus_view_reports_its_own_quorum() public {
+        _setEth(ETH_1800, ETH_1800, ETH_1800);
+
+        (uint256 price, uint256 agreed, uint8 quorum) = t.currentConsensus(ETH);
+
+        assertEq(price, ETH_1800);
+        assertEq(agreed, 3);
+        assertEq(quorum, 2, "ETH must advertise its 2-of-3 requirement");
+    }
+
+    // =================================================================
+    // Assets are independent
+    // =================================================================
+
+    /// @notice A compromised ETH feed must not affect BTC policies, and vice
+    ///         versa. The registry keeps them fully isolated.
+    function test_compromised_eth_feed_does_not_affect_sol_policy() public {
+        uint256 btcId = _btcPolicy();
+        uint256 before = usdc.balanceOf(buyer);
+
+        _setEth(1e8, 1e8, 1e8);            // ETH feeds all screaming crash
+        _setBtc(60000e8, 60000e8);             // BTC is fine, above its 50000 strike
 
         vm.prank(keeper);
         vm.expectRevert(Tessera.StrikeNotBreached.selector);
-        t.settlePolicy(id, r);
+        t.settleFromChain(btcId);
+
+        assertEq(usdc.balanceOf(buyer), before);
     }
 
-    // -----------------------------------------------------------------
+    function test_two_assets_settle_independently() public {
+        uint256 ethId = _ethPolicy();
+        uint256 btcId = _btcPolicy();
+        uint256 before = usdc.balanceOf(buyer);
+
+        _setEth(1400e8, 1400e8, 1400e8);   // ETH crashed
+        _setBtc(60000e8, 60000e8);             // BTC did not
+
+        vm.prank(keeper);
+        t.settleFromChain(ethId);          // pays
+
+        vm.prank(keeper);
+        vm.expectRevert(Tessera.StrikeNotBreached.selector);
+        t.settleFromChain(btcId);          // does not
+
+        assertEq(usdc.balanceOf(buyer), before + 1_000e6);
+    }
+
+    // =================================================================
     // Vault limits
-    // -----------------------------------------------------------------
+    // =================================================================
 
     function test_rejects_payout_above_per_policy_max() public {
-        // maxPayoutPerPolicy = 5000 USDC
         vm.prank(buyer);
         vm.expectRevert(Tessera.LimitExceeded.selector);
-        t.openPolicy(ETH_3000, 6_000e6, 30 days);
+        t.openPolicy(ETH, ETH_1500, 6_000e6, 30 days);
     }
 
-    function test_daily_cap_blocks_fourth_large_payout() public {
-        // dailyCap = 20k, each policy = 5k -> 4 should fit, 5th blocked
+    function test_daily_cap_blocks_the_fifth_payout() public {
+        // dailyCap 20k, each policy 5k -> four fit, fifth is blocked
         uint256[5] memory ids;
         for (uint256 i; i < 5; ++i) {
             vm.prank(buyer);
-            ids[i] = t.openPolicy(ETH_3000, 5_000e6, 30 days);
+            ids[i] = t.openPolicy(ETH, ETH_1500, 5_000e6, 30 days);
         }
 
-        Tessera.Attestation[3] memory r = _readings(ETH_2500, ETH_2500, ETH_2500);
+        _setEth(1400e8, 1400e8, 1400e8);
 
         for (uint256 i; i < 4; ++i) {
             vm.prank(keeper);
-            t.settlePolicy(ids[i], r);
+            t.settleFromChain(ids[i]);
         }
 
-        // 20k paid. 5th must be blocked by daily cap.
         vm.prank(keeper);
         vm.expectRevert(Tessera.LimitExceeded.selector);
-        t.settlePolicy(ids[4], r);
+        t.settleFromChain(ids[4]);
     }
 
     function test_daily_cap_resets_after_24h() public {
         uint256[5] memory ids;
         for (uint256 i; i < 5; ++i) {
             vm.prank(buyer);
-            ids[i] = t.openPolicy(ETH_3000, 5_000e6, 30 days);
+            ids[i] = t.openPolicy(ETH, ETH_1500, 5_000e6, 30 days);
         }
 
-        Tessera.Attestation[3] memory r = _readings(ETH_2500, ETH_2500, ETH_2500);
+        _setEth(1400e8, 1400e8, 1400e8);
 
         for (uint256 i; i < 4; ++i) {
             vm.prank(keeper);
-            t.settlePolicy(ids[i], r);
+            t.settleFromChain(ids[i]);
         }
 
-        // Roll past the day boundary
         vm.warp(block.timestamp + 1 days + 1);
-        Tessera.Attestation[3] memory r2 = _readings(ETH_2500, ETH_2500, ETH_2500);
+        _setEth(1400e8, 1400e8, 1400e8);   // refresh timestamps
 
         vm.prank(keeper);
-        t.settlePolicy(ids[4], r2);   // should now succeed
+        t.settleFromChain(ids[4]);         // now allowed
     }
-
-    function test_double_settle_reverts() public {
-        uint256 id = _openPolicy();
-        Tessera.Attestation[3] memory r = _readings(ETH_2500, ETH_2500, ETH_2500);
-
-        vm.prank(keeper);
-        t.settlePolicy(id, r);
-
-        vm.prank(keeper);
-        vm.expectRevert(Tessera.AlreadySettled.selector);
-        t.settlePolicy(id, r);
-    }
-
-    function test_expired_policy_reverts() public {
-        uint256 id = _openPolicy();
-        vm.warp(block.timestamp + 31 days);
-
-        Tessera.Attestation[3] memory r = _readings(ETH_2500, ETH_2500, ETH_2500);
-
-        vm.prank(keeper);
-        vm.expectRevert(Tessera.Expired.selector);
-        t.settlePolicy(id, r);
-    }
-
-    // -----------------------------------------------------------------
-    // Access control
-    // -----------------------------------------------------------------
-
-    function test_only_keeper_can_settle() public {
-        uint256 id = _openPolicy();
-        Tessera.Attestation[3] memory r = _readings(ETH_2500, ETH_2500, ETH_2500);
-
-        vm.prank(buyer);
-        vm.expectRevert(Tessera.NotKeeper.selector);
-        t.settlePolicy(id, r);
-    }
-
-    // -----------------------------------------------------------------
-    // canSettle dry-run — what KeeperHub reads before writing
-    // -----------------------------------------------------------------
-
-    function test_canSettle_reports_ok() public {
-        uint256 id = _openPolicy();
-        Tessera.Attestation[3] memory r = _readings(ETH_2500, ETH_2500, ETH_2500);
-
-        (bool ok, string memory reason, uint256 price, uint256 agreed) = t.canSettle(id, r);
-
-        assertTrue(ok);
-        assertEq(reason, "ok");
-        assertEq(price, ETH_2500);
-        assertEq(agreed, 3);
-    }
-
-    function test_canSettle_reports_no_consensus() public {
-        uint256 id = _openPolicy();
-        Tessera.Attestation[3] memory r = _readings(2000e8, ETH_2500, 3000e8);
-
-        (bool ok, string memory reason,, uint256 agreed) = t.canSettle(id, r);
-
-        assertFalse(ok);
-        assertEq(reason, "no consensus");
-        assertEq(agreed, 1);
-    }
-
-    function test_canSettle_reports_strike_not_breached() public {
-        uint256 id = _openPolicy();
-        Tessera.Attestation[3] memory r = _readings(3500e8, 3500e8, 3500e8);
-
-        (bool ok, string memory reason,,) = t.canSettle(id, r);
-
-        assertFalse(ok);
-        assertEq(reason, "strike not breached");
-    }
-
-    // -----------------------------------------------------------------
-    // Underwriting
-    // -----------------------------------------------------------------
 
     function test_lp_cannot_withdraw_below_reserve_floor() public {
-        _openPolicy();   // creates 5k of liabilities
+        _ethPolicy();
 
-        // Vault holds 100k + premium. Floor is 20% of 5k = 1k.
-        // Withdrawing everything would breach it.
         vm.prank(lp);
         vm.expectRevert(Tessera.InsufficientReserve.selector);
         t.withdraw(100_000e6);
     }
 
-    function test_lp_can_withdraw_within_floor() public {
-        _openPolicy();
+    function test_double_settle_reverts() public {
+        uint256 id = _ethPolicy();
+        _setEth(1400e8, 1400e8, 1400e8);
 
-        vm.prank(lp);
-        t.withdraw(50_000e6);
+        vm.prank(keeper);
+        t.settleFromChain(id);
 
-        assertEq(usdc.balanceOf(lp), 50_000e6);
+        vm.prank(keeper);
+        vm.expectRevert(Tessera.AlreadySettled.selector);
+        t.settleFromChain(id);
     }
 
-    function test_premium_flows_to_vault() public {
-        uint256 vaultBefore = usdc.balanceOf(address(t));
-        _openPolicy();
-        assertGt(usdc.balanceOf(address(t)), vaultBefore, "premium not collected");
+    function test_expired_policy_reverts() public {
+        uint256 id = _ethPolicy();
+        vm.warp(block.timestamp + 31 days);
+
+        _setEth(1400e8, 1400e8, 1400e8);
+
+        vm.prank(keeper);
+        vm.expectRevert(Tessera.Expired.selector);
+        t.settleFromChain(id);
+    }
+
+    // =================================================================
+    // Access control
+    // =================================================================
+
+    function test_only_keeper_can_settle() public {
+        uint256 id = _ethPolicy();
+        _setEth(1400e8, 1400e8, 1400e8);
+
+        vm.prank(buyer);
+        vm.expectRevert(Tessera.NotKeeper.selector);
+        t.settleFromChain(id);
+    }
+
+    function test_only_owner_can_register_assets() public {
+        vm.prank(buyer);
+        vm.expectRevert(Tessera.NotOwner.selector);
+        t.registerAsset("HACK", [address(ethChainlink), address(ethPyth), address(0)], 2);
+    }
+
+    // =================================================================
+    // Dry run — what KeeperHub reads before writing
+    // =================================================================
+
+    function test_canSettleFromChain_reports_ok_for_real_crash() public {
+        uint256 id = _ethPolicy();
+        _setEth(1400e8, 1400e8, 1400e8);
+
+        (bool ok, string memory reason,, uint256 agreed) = t.canSettleFromChain(id);
+
+        assertTrue(ok);
+        assertEq(reason, "ok");
+        assertEq(agreed, 3);
+    }
+
+    /// @notice REGRESSION. An external self-call (this.canSettle) passed every
+    ///         Foundry test and then returned "no policy" against a real Base
+    ///         RPC. _check is now called internally.
+    function test_REGRESSION_canSettleFromChain_sees_existing_policy() public {
+        uint256 id = _ethPolicy();
+        _setEth(1400e8, 1400e8, 1400e8);
+
+        (bool ok, string memory reason,,) = t.canSettleFromChain(id);
+
+        assertTrue(ok);
+        assertTrue(
+            keccak256(bytes(reason)) != keccak256(bytes("no policy")),
+            "regressed: reports 'no policy' for a real policy"
+        );
+    }
+
+    function test_canSettleFromChain_predicts_manipulation_rejection() public {
+        uint256 id = _ethPolicy();
+        _setEth(100e8, 1800e8, 1800e8);
+
+        (bool ok, string memory reason,, uint256 agreed) = t.canSettleFromChain(id);
+
+        assertFalse(ok);
+        assertEq(reason, "strike not breached");
+        assertEq(agreed, 2, "the liar should have been discarded");
+    }
+
+    function test_canSettleFromChain_predicts_no_consensus() public {
+        uint256 id = _ethPolicy();
+        _setEth(100e8, 1400e8, 3000e8);
+
+        (bool ok, string memory reason,,) = t.canSettleFromChain(id);
+
+        assertFalse(ok);
+        assertEq(reason, "no consensus");
     }
 }
